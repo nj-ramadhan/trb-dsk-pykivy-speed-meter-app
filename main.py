@@ -191,6 +191,13 @@ STANDARD_MIN_SPEED = float(config['standard']['STANDARD_MIN_SPEED']) # in rpm
 STANDARD_MAX_SPEED = float(config['standard']['STANDARD_MAX_SPEED']) # in rpm
 STANDARD_MAX_SIDESLIP = float(config['standard']['STANDARD_MAX_SIDESLIP']) # in mm
 
+# Speed & sideslip: pengukuran dimulai manual lewat tombol MULAI, bukan otomatis saat masuk halaman.
+# False = belum ada pengukuran di sesi halaman ini (tampilan siap, tombol SIMPAN nonaktif).
+flag_speed_measured = False
+flag_sideslip_measured = False
+# Speed: tanpa timer akuisisi; baca terus sampai operator menekan STOP.
+flag_speed_continuous = False
+
 ## Komunikasi PLC (Modbus TCP)
 # Satu koneksi persisten: connect() hanya kalau belum tersambung, tidak connect/close tiap detik.
 # Connect/close berulang-ulang bisa menghabiskan slot koneksi Modbus TCP di PLC yang juga
@@ -502,17 +509,27 @@ class ScreenMain(MDScreen):
             self.ids.lb_dash_belum_uji.text = str(dt_dash_belum_uji)
             self.ids.lb_dash_sudah_uji.text = str(dt_dash_sudah_uji)
 
-            screen_speed_meter.ids.lb_speed_val.text = str(dt_speed_value)
-            screen_sideslip_meter.ids.lb_sideslip_val.text = str(dt_sideslip_value)
+            if flag_speed_measured:
+                screen_speed_meter.ids.lb_speed_val.text = str(dt_speed_value)
+            if flag_sideslip_measured:
+                screen_sideslip_meter.ids.lb_sideslip_val.text = str(dt_sideslip_value)
 
             if(not flag_play):
-                screen_speed_meter.ids.bt_save.md_bg_color = colors['Green']['200']
-                screen_speed_meter.ids.bt_save.disabled = False
-                screen_speed_meter.ids.bt_reload.md_bg_color = colors['Red']['A200']
+                if flag_speed_measured:
+                    screen_speed_meter.ids.bt_save.md_bg_color = colors['Green']['200']
+                    screen_speed_meter.ids.bt_save.disabled = False
+                    screen_speed_meter.ids.bt_reload.md_bg_color = colors['Red']['A200']
+                else:
+                    screen_speed_meter.ids.bt_save.disabled = True
+                    screen_speed_meter.ids.bt_reload.md_bg_color = colors['Green']['200']
                 screen_speed_meter.ids.bt_reload.disabled = False
-                screen_sideslip_meter.ids.bt_save.md_bg_color = colors['Green']['200']
-                screen_sideslip_meter.ids.bt_save.disabled = False
-                screen_sideslip_meter.ids.bt_reload.md_bg_color = colors['Red']['A200']
+                if flag_sideslip_measured:
+                    screen_sideslip_meter.ids.bt_save.md_bg_color = colors['Green']['200']
+                    screen_sideslip_meter.ids.bt_save.disabled = False
+                    screen_sideslip_meter.ids.bt_reload.md_bg_color = colors['Red']['A200']
+                else:
+                    screen_sideslip_meter.ids.bt_save.disabled = True
+                    screen_sideslip_meter.ids.bt_reload.md_bg_color = colors['Green']['200']
                 screen_sideslip_meter.ids.bt_reload.disabled = False
             else:
                 screen_speed_meter.ids.bt_reload.disabled = True
@@ -555,34 +572,46 @@ class ScreenMain(MDScreen):
                 screen_sideslip_meter.ids.lb_comm.text = 'PLC Terhubung'
 
             if(count_starting <= 0):
-                screen_speed_meter.ids.lb_test_subtitle.text = "HASIL PENGUKURAN"
-                screen_speed_meter.ids.lb_speed_val.text = str(dt_speed_value)
-                screen_sideslip_meter.ids.lb_test_subtitle.text = "HASIL PENGUKURAN"
-                screen_sideslip_meter.ids.lb_sideslip_val.text = str(dt_sideslip_value)
+                if flag_speed_measured:
+                    screen_speed_meter.ids.lb_test_subtitle.text = "SEDANG MENGUKUR" if flag_speed_continuous else "HASIL PENGUKURAN"
+                    screen_speed_meter.ids.lb_speed_val.text = str(dt_speed_value)
+                if flag_sideslip_measured:
+                    screen_sideslip_meter.ids.lb_test_subtitle.text = "HASIL PENGUKURAN"
+                    screen_sideslip_meter.ids.lb_sideslip_val.text = str(dt_sideslip_value)
 
-                if((dt_speed_value >= STANDARD_MIN_SPEED) and (dt_speed_value <= STANDARD_MAX_SPEED)):
+                if not flag_speed_measured:
+                    pass
+                elif flag_speed_continuous:
+                    screen_speed_meter.ids.lb_info.text = "Silahkan Injak Pedal Gas Sesuai Arahan,\nTekan Tombol STOP Untuk Mengakhiri Pengukuran"
+                elif((dt_speed_value >= STANDARD_MIN_SPEED) and (dt_speed_value <= STANDARD_MAX_SPEED)):
                     screen_speed_meter.ids.lb_info.text = f"Ambang Batas Kecepatan yang diperbolehkan adalah {STANDARD_MIN_SPEED} hingga {STANDARD_MAX_SPEED} rpm.\nDeviasi Kecepatan Kendaraan Anda Didalam Ambang Batas"
                 else:
                     screen_speed_meter.ids.lb_info.text = f"Ambang Batas Kecepatan yang diperbolehkan adalah {STANDARD_MIN_SPEED} hingga {STANDARD_MAX_SPEED} rpm.\nDeviasi Kecepatan Kendaraan Anda Diluar Ambang Batas"
 
-                if((dt_sideslip_value <= STANDARD_MAX_SIDESLIP) and (dt_sideslip_value >= -STANDARD_MAX_SIDESLIP)):
+                if not flag_sideslip_measured:
+                    pass
+                elif(abs(dt_sideslip_value) <= STANDARD_MAX_SIDESLIP):
                     screen_sideslip_meter.ids.lb_info.text = f"Ambang Batas Bergesernya Roda Kendaraan adalah {STANDARD_MAX_SIDESLIP} mm,\nPergeseran Roda Kendaraan Anda Dalam Range Ambang Batas"
                 else:
                     screen_sideslip_meter.ids.lb_info.text = f"Ambang Batas Bergesernya Roda Kendaraan adalah {STANDARD_MAX_SIDESLIP} mm,\nPergeseran Roda Kendaraan Anda Diluar Ambang Batas"
 
             elif(count_starting > 0):
                 if(flag_play):
-                    screen_speed_meter.ids.lb_test_subtitle.text = "MEMULAI PENGUKURAN"
-                    screen_speed_meter.ids.lb_speed_val.text = str(count_starting)
-                    screen_speed_meter.ids.lb_info.text = "Silahkan Injak Pedal Gas Sesuai Arahan"
+                    if flag_speed_measured:
+                        screen_speed_meter.ids.lb_test_subtitle.text = "MEMULAI PENGUKURAN"
+                        screen_speed_meter.ids.lb_speed_val.text = str(count_starting)
+                        screen_speed_meter.ids.lb_info.text = "Silahkan Injak Pedal Gas Sesuai Arahan"
 
-                    screen_sideslip_meter.ids.lb_test_subtitle.text = "MEMULAI PENGUKURAN"
-                    screen_sideslip_meter.ids.lb_sideslip_val.text = str(count_starting)
-                    screen_sideslip_meter.ids.lb_info.text = "Silahkan Gerakkan Kendaraan Anda Tanpa Memegang Kemudi"
+                    if flag_sideslip_measured:
+                        screen_sideslip_meter.ids.lb_test_subtitle.text = "MEMULAI PENGUKURAN"
+                        screen_sideslip_meter.ids.lb_sideslip_val.text = str(count_starting)
+                        screen_sideslip_meter.ids.lb_info.text = "Silahkan Gerakkan Kendaraan Anda Tanpa Memegang Kemudi"
 
             if(count_get_data <= 0):
                 if(not flag_play):
-                    if((dt_speed_value >= STANDARD_MIN_SPEED) and (dt_speed_value <= STANDARD_MAX_SPEED)):
+                    if not flag_speed_measured:
+                        pass
+                    elif((dt_speed_value >= STANDARD_MIN_SPEED) and (dt_speed_value <= STANDARD_MAX_SPEED)):
                         screen_speed_meter.ids.lb_test_result.md_bg_color = colors['Green']['200']
                         screen_speed_meter.ids.lb_test_result.text = "LULUS"
                         dt_speed_flag = 1
@@ -593,7 +622,9 @@ class ScreenMain(MDScreen):
                         dt_speed_flag = 0
                         screen_speed_meter.ids.lb_test_result.text_color = colors['Red']['A700']
 
-                    if((dt_sideslip_value <= STANDARD_MAX_SIDESLIP) and (dt_sideslip_value >= -STANDARD_MAX_SIDESLIP)):
+                    if not flag_sideslip_measured:
+                        pass
+                    elif(abs(dt_sideslip_value) <= STANDARD_MAX_SIDESLIP):
                         screen_sideslip_meter.ids.lb_test_result.md_bg_color = colors['Green']['200']
                         screen_sideslip_meter.ids.lb_test_result.text = "LULUS"
                         dt_sideslip_flag = 1
@@ -686,15 +717,18 @@ class ScreenMain(MDScreen):
         global dt_speed_value, dt_sideslip_value
         global flag_play
         try:
-            if(count_starting > 0):
-                count_starting -= 1              
+            if flag_speed_continuous:
+                pass    # speed: tidak ada hitung mundur, berhenti hanya lewat tombol STOP
+            else:
+                if(count_starting > 0):
+                    count_starting -= 1
 
-            if(count_get_data > 0):
-                count_get_data -= 1
-                
-            elif(count_get_data <= 0):
-                flag_play = False
-                Clock.unschedule(self.regular_get_data)
+                if(count_get_data > 0):
+                    count_get_data -= 1
+
+                elif(count_get_data <= 0):
+                    flag_play = False
+                    Clock.unschedule(self.regular_get_data)
 
             if SIMULATION_MODE:
                 dt_speed_value = np.round(np.random.uniform(STANDARD_MIN_SPEED - 5, STANDARD_MAX_SPEED + 5), 2)
@@ -1612,34 +1646,14 @@ class ScreenMenu(MDScreen):
         self.ids.lb_warna.text = '-' if dt_warna == None else f"{db_warna[np.where(db_warna == dt_warna)[0][0],1]}"
 
     def exec_start_speed(self):
-        global flag_play
-        global count_starting, count_get_data
-
-        screen_main = self.screen_manager.get_screen('screen_main')
-
-        count_starting = COUNT_STARTING_SPEED
-        count_get_data = COUNT_ACQUISITION_SPEED
-
+        # Hanya membuka halaman; pengukuran dimulai manual dengan tombol MULAI di halaman speed meter.
         if(not flag_play):
-            Clock.schedule_interval(screen_main.regular_get_data, GET_DATA_INTERVAL)
             self.open_screen_speed_meter()
-            flag_play = True
-            log_audit("TEST_START_SPEED", f"antrian={dt_no_antri} nopol={dt_no_pol} user={dt_user} simulation={SIMULATION_MODE}")
 
     def exec_start_sideslip(self):
-        global flag_play
-        global count_starting, count_get_data
-
-        screen_main = self.screen_manager.get_screen('screen_main')
-
-        count_starting = COUNT_STARTING_SIDESLIP
-        count_get_data = COUNT_ACQUISITION_SIDESLIP
-
+        # Hanya membuka halaman; pengukuran dimulai manual dengan tombol MULAI di halaman sideslip.
         if(not flag_play):
-            Clock.schedule_interval(screen_main.regular_get_data, GET_DATA_INTERVAL)
             self.open_screen_sideslip_meter()
-            flag_play = True
-            log_audit("TEST_START_SIDESLIP", f"antrian={dt_no_antri} nopol={dt_no_pol} user={dt_user} simulation={SIMULATION_MODE}")
 
     def exec_navigate_main(self):
         try:
@@ -1686,8 +1700,8 @@ class ScreenSpeedMeter(MDScreen):
         self.ids.lb_bhn_bkr.text = '-' if dt_bhn_bkr == None else f"{db_bahan_bakar[np.where(db_bahan_bakar == dt_bhn_bkr)[0][0],1]}"
         self.ids.lb_warna.text = '-' if dt_warna == None else f"{db_warna[np.where(db_warna == dt_warna)[0][0],1]}"
         
-        self.exec_start_speed()
-        
+        self.exec_ready_speed()
+
     def exec_cylinder_up(self):
         global flag_conn_stat, flag_cylinder
 
@@ -1720,40 +1734,70 @@ class ScreenSpeedMeter(MDScreen):
         except:
             toast("error send exec_cylinder_stop data to PLC Slave")    
 
-    def exec_start_speed(self):
-        global flag_play
-        global count_starting, count_get_data
-        try:
-            screen_main = self.screen_manager.get_screen('screen_main')
-            count_starting = COUNT_STARTING_SPEED
-            count_get_data = COUNT_ACQUISITION_SPEED
+    def exec_ready_speed(self):
+        # Tampilan awal: belum mengukur, tunggu operator menekan MULAI.
+        global flag_speed_measured, dt_speed_value, dt_speed_flag
+        flag_speed_measured = False
+        dt_speed_value = dt_speed_flag = 0
+        self.ids.lb_test_subtitle.text = "SIAP MENGUKUR"
+        self.ids.lb_speed_val.text = "..."
+        self.ids.lb_info.text = "Posisikan Kendaraan, Lalu Tekan Tombol MULAI"
+        self.ids.lb_test_result.md_bg_color = "#EEEEEE"
+        self.ids.lb_test_result.text = ""
+        self.ids.bt_reload.text = "MULAI"
+        self.ids.bt_reload.icon = "play"
+        self.ids.bt_reload.md_bg_color = colors['Green']['200']
+        self.ids.bt_reload.disabled = flag_play
+        self.ids.bt_save.disabled = True
+        self.ids.bt_stop.disabled = True
 
-            if(not flag_play):
-                Clock.schedule_interval(screen_main.regular_get_data, GET_DATA_INTERVAL)
-                flag_play = True
+    def exec_reload(self):
+        # Tombol MULAI / ULANGI: mulai baca speed terus-menerus (tanpa timer) sampai STOP ditekan.
+        global flag_play, flag_speed_measured, flag_speed_continuous
+        global count_starting, count_get_data, dt_speed_value
+        try:
+            if flag_play:
+                return
+            screen_main = self.screen_manager.get_screen('screen_main')
+            count_starting = 0      # tanpa hitung mundur awal
+            count_get_data = 1      # > 0 selama mengukur: hasil LULUS/TIDAK belum ditampilkan
+            dt_speed_value = 0
+            flag_speed_measured = True
+            flag_speed_continuous = True
+            self.ids.bt_reload.disabled = True
+            self.ids.bt_reload.text = "ULANGI"
+            self.ids.bt_reload.icon = "reload"
+            self.ids.bt_save.disabled = True
+            self.ids.bt_stop.disabled = False
+            self.ids.lb_speed_val.text = "..."
+
+            Clock.schedule_interval(screen_main.regular_get_data, GET_DATA_INTERVAL)
+            flag_play = True
+            log_audit("TEST_START_SPEED", f"antrian={dt_no_antri} nopol={dt_no_pol} user={dt_user} simulation={SIMULATION_MODE}")
         except Exception as e:
             toast_msg = f'Terjadi kesalahan saat memulai pengujian Speedo Meter'
             toast(toast_msg)
-            Logger.error(f"{self.name}: {toast_msg}, {e}")  
+            Logger.error(f"{self.name}: {toast_msg}, {e}")
 
-    def exec_reload(self):
-        global flag_play
-        global count_starting, count_get_data, dt_speed_value
+    def exec_stop(self):
+        # Tombol STOP: hentikan pembacaan; nilai terakhir jadi hasil pengukuran.
+        global flag_play, flag_speed_continuous
+        global count_starting, count_get_data
         try:
+            if not flag_speed_continuous:
+                return
             screen_main = self.screen_manager.get_screen('screen_main')
-            count_starting = COUNT_STARTING_SPEED
-            count_get_data = COUNT_ACQUISITION_SPEED
-            dt_speed_value = 0
-            self.ids.bt_reload.disabled = True
-            self.ids.lb_speed_val.text = "..."
-
-            if(not flag_play):
-                Clock.schedule_interval(screen_main.regular_get_data, GET_DATA_INTERVAL)
-                flag_play = True
+            Clock.unschedule(screen_main.regular_get_data)
+            flag_speed_continuous = False
+            flag_play = False
+            count_starting = 0
+            count_get_data = 0      # memicu penentuan LULUS/TIDAK LULUS di regular_update_display
+            self.ids.bt_stop.disabled = True
+            log_audit("TEST_STOP_SPEED", f"antrian={dt_no_antri} nopol={dt_no_pol} value={dt_speed_value} user={dt_user}")
         except Exception as e:
-            toast_msg = f'Terjadi kesalahan saat memulai ulang pengujian Speedo Meter'
+            toast_msg = f'Terjadi kesalahan saat menghentikan pengujian Speedo Meter'
             toast(toast_msg)
-            Logger.error(f"{self.name}: {toast_msg}, {e}")  
+            Logger.error(f"{self.name}: {toast_msg}, {e}")
 
     def exec_save(self):
         global mydb, db_antrian
@@ -1952,10 +1996,13 @@ class ScreenSpeedMeter(MDScreen):
     #         Logger.error(f"{self.name}: {toast_msg}, {e}")  
             
     def open_screen_main(self):
-        global flag_play        
+        global flag_play, flag_speed_continuous
         global count_starting, count_get_data
 
         try:
+            # hentikan pembacaan kalau KEMBALI ditekan saat masih mengukur (tanpa timer tidak berhenti sendiri)
+            Clock.unschedule(self.screen_manager.get_screen('screen_main').regular_get_data)
+            flag_speed_continuous = False
             count_starting = COUNT_STARTING_SPEED
             count_get_data = COUNT_ACQUISITION_SPEED
             flag_play = False
@@ -1994,43 +2041,48 @@ class ScreenSideSlipMeter(MDScreen):
         self.ids.lb_brt_ksg.text = str(dt_brt_ksg)
         self.ids.lb_bhn_bkr.text = '-' if dt_bhn_bkr == None else f"{db_bahan_bakar[np.where(db_bahan_bakar == dt_bhn_bkr)[0][0],1]}"
         self.ids.lb_warna.text = '-' if dt_warna == None else f"{db_warna[np.where(db_warna == dt_warna)[0][0],1]}"
-        
-        self.exec_start_sideslip()
 
-    def exec_start_sideslip(self):
-        global flag_play
-        global count_starting, count_get_data
-        try:
-            screen_main = self.screen_manager.get_screen('screen_main')
+        self.exec_ready_sideslip()
 
-            count_starting = COUNT_STARTING_SIDESLIP
-            count_get_data = COUNT_ACQUISITION_SIDESLIP
-
-            if(not flag_play):
-                Clock.schedule_interval(screen_main.regular_get_data, GET_DATA_INTERVAL)
-                flag_play = True            
-        except Exception as e:
-            toast_msg = f'Terjadi kesalahan saat memulai pengujian Sideslip'
-            toast(toast_msg)
-            Logger.error(f"{self.name}: {toast_msg}, {e}")  
-
+    def exec_ready_sideslip(self):
+        # Tampilan awal: belum mengukur, tunggu operator menekan MULAI.
+        global flag_sideslip_measured, dt_sideslip_value, dt_sideslip_flag
+        flag_sideslip_measured = False
+        dt_sideslip_value = dt_sideslip_flag = 0
+        self.ids.lb_test_subtitle.text = "SIAP MENGUKUR"
+        self.ids.lb_sideslip_val.text = "..."
+        self.ids.lb_info.text = "Posisikan Kendaraan, Lalu Tekan Tombol MULAI"
+        self.ids.lb_test_result.md_bg_color = "#EEEEEE"
+        self.ids.lb_test_result.text = ""
+        self.ids.bt_reload.text = "MULAI"
+        self.ids.bt_reload.icon = "play"
+        self.ids.bt_reload.md_bg_color = colors['Green']['200']
+        self.ids.bt_reload.disabled = flag_play
+        self.ids.bt_save.disabled = True
 
     def exec_reload(self):
-        global flag_play
+        # Tombol MULAI / ULANGI: memulai pengukuran sideslip.
+        global flag_play, flag_sideslip_measured
         global count_starting, count_get_data, dt_sideslip_value
         try:
+            if flag_play:
+                return
             screen_main = self.screen_manager.get_screen('screen_main')
             count_starting = COUNT_STARTING_SIDESLIP
             count_get_data = COUNT_ACQUISITION_SIDESLIP
             dt_sideslip_value = 0
+            flag_sideslip_measured = True
             self.ids.bt_reload.disabled = True
+            self.ids.bt_reload.text = "ULANGI"
+            self.ids.bt_reload.icon = "reload"
+            self.ids.bt_save.disabled = True
             self.ids.lb_sideslip_val.text = "..."
 
-            if(not flag_play):
-                Clock.schedule_interval(screen_main.regular_get_data, GET_DATA_INTERVAL)
-                flag_play = True          
+            Clock.schedule_interval(screen_main.regular_get_data, GET_DATA_INTERVAL)
+            flag_play = True
+            log_audit("TEST_START_SIDESLIP", f"antrian={dt_no_antri} nopol={dt_no_pol} user={dt_user} simulation={SIMULATION_MODE}")
         except Exception as e:
-            toast_msg = f'Terjadi kesalahan saat memulai ulang pengujian Sideslip'
+            toast_msg = f'Terjadi kesalahan saat memulai pengujian Sideslip'
             toast(toast_msg)
             Logger.error(f"{self.name}: {toast_msg}, {e}")  
 
