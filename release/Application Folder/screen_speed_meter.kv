@@ -325,9 +325,20 @@
 							theme_text_color: "Custom"
 							text_color: "#EEEEEE"
 							md_bg_color: "#FF2A2A"
-							pos_hint: {'x':.275, 'y':.06}
+							pos_hint: {'x':.2, 'y':.06}
 							disabled: True
 							on_press: root.exec_reload()
+
+						MDRectangleFlatIconButton:
+							id: bt_stop
+							text: "STOP"
+							icon: "stop"
+							theme_text_color: "Custom"
+							text_color: "#EEEEEE"
+							md_bg_color: "#FF2A2A"
+							pos_hint: {'x':.35, 'y':.06}
+							disabled: True
+							on_press: root.exec_stop()
 
 						MDRectangleFlatIconButton:
 							id: bt_save
@@ -336,7 +347,7 @@
 							theme_text_color: "Custom"
 							text_color: "#EEEEEE"
 							md_bg_color: "#2CA02C"
-							pos_hint: {'x':.425, 'y':.06}
+							pos_hint: {'x':.5, 'y':.06}
 							disabled: True
 							on_press: root.exec_save()
 
@@ -348,7 +359,7 @@
 							md_bg_color: "4471C4"
 							text_color: "#EEEEEE"
 							md_bg_color: "4471C4"
-							pos_hint: {'x':.575, 'y':.06}
+							pos_hint: {'x':.65, 'y':.06}
 							on_press: root.open_screen_main()
 
 		# footer layout
