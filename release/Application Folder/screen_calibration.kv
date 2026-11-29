@@ -15,7 +15,7 @@
                     
             Image:
                 id: logo
-                source:'assets/images/logo-trb.png'
+                source: app.logo_company
                 size_hint_x: 0.15
                 allow_stretch: True 
 
@@ -171,8 +171,45 @@
 								on_press: root.exec_calibrate_ppr_speed()
 
 						MDBoxLayout:
-							orientation: "horizontal"
-							size_hint_y: 0.6	
+							orientation: "vertical"
+							size_hint_y: 0.6
+							spacing: 10
+							MDLabel:
+								text: "Kalibrasi Otomatis: tahan kecepatan stabil, isi kecepatan acuan"
+								halign: "left"
+								valign: "middle"
+								font_style: 'Subtitle1'
+								size_hint_y: 0.2
+							MDBoxLayout:
+								orientation: "horizontal"
+								size_hint_y: 0.3
+								MDLabel:
+									text: "Kecepatan Acuan"
+									halign: "left"
+									valign: "middle"
+									font_style: 'H6'
+									size_hint_x: 0.3
+								MDTextField:
+									id: tx_auto_speed_ref
+									hint_text: "km/jam (mis. 40)"
+									size_hint_x: 0.4
+									input_filter: 'float'
+									text_color_focus: "#4471C4"
+								MDRectangleFlatIconButton:
+									id: bt_auto_calibrate_speed
+									size_hint_x: 0.3
+									icon: "auto-fix"
+									text: "KALIBRASI OTOMATIS"
+									text_color: "#EEEEEE"
+									md_bg_color: "#FF7F0E"
+									on_press: root.exec_auto_calibrate_speed()
+							MDLabel:
+								id: lb_auto_speed_status
+								text: ""
+								halign: "left"
+								valign: "middle"
+								font_style: 'Body1'
+								size_hint_y: 0.2
 
 				MDBoxLayout:
 					orientation: "vertical"
@@ -255,8 +292,62 @@
 								on_press: root.exec_calibrate_ppr_sideslip()
 
 						MDBoxLayout:
-							orientation: "horizontal"
-							size_hint_y: 0.6								
+							orientation: "vertical"
+							size_hint_y: 0.6
+							spacing: 10
+							MDLabel:
+								text: "Kalibrasi Otomatis: NOL di posisi awal, geser plat, isi pergeseran acuan"
+								halign: "left"
+								valign: "middle"
+								font_style: 'Subtitle1'
+								size_hint_y: 0.2
+							MDBoxLayout:
+								orientation: "horizontal"
+								size_hint_y: 0.3
+								MDLabel:
+									text: "Titik Nol"
+									halign: "left"
+									valign: "middle"
+									font_style: 'H6'
+									size_hint_x: 0.7
+								MDRectangleFlatIconButton:
+									id: bt_auto_zero_sideslip
+									size_hint_x: 0.3
+									icon: "crosshairs-gps"
+									text: "NOL"
+									text_color: "#EEEEEE"
+									md_bg_color: "#4471C4"
+									on_press: root.exec_auto_zero_sideslip()
+							MDBoxLayout:
+								orientation: "horizontal"
+								size_hint_y: 0.3
+								MDLabel:
+									text: "Pergeseran Acuan"
+									halign: "left"
+									valign: "middle"
+									font_style: 'H6'
+									size_hint_x: 0.3
+								MDTextField:
+									id: tx_auto_sideslip_ref
+									hint_text: "mm (mis. 10)"
+									size_hint_x: 0.4
+									input_filter: 'float'
+									text_color_focus: "#4471C4"
+								MDRectangleFlatIconButton:
+									id: bt_auto_calibrate_sideslip
+									size_hint_x: 0.3
+									icon: "auto-fix"
+									text: "KALIBRASI OTOMATIS"
+									text_color: "#EEEEEE"
+									md_bg_color: "#FF7F0E"
+									on_press: root.exec_auto_calibrate_sideslip()
+							MDLabel:
+								id: lb_auto_sideslip_status
+								text: ""
+								halign: "left"
+								valign: "middle"
+								font_style: 'Body1'
+								size_hint_y: 0.2
 	
 			MDBoxLayout:
 				orientation: "horizontal"
