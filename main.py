@@ -1,5 +1,5 @@
 import datetime
-import os, sys, time
+import os, sys, time, hashlib, threading
 import logging
 import tempfile
 import traceback
@@ -92,6 +92,7 @@ Config.set('kivy', 'keyboard_mode', 'system')
 
 from kivy.logger import Logger
 from kivy.clock import Clock
+from kivy.properties import StringProperty
 from kivy.lang import Builder
 from kivy.core.window import Window
 from kivy.core.text import LabelBase
@@ -171,7 +172,11 @@ PRINTER_THERM_TIMEOUT = float(config['setting']['PRINTER_THERM_TIMEOUT'])
 PRINTER_THERM_DSRDTR = bool(config['setting']['PRINTER_THERM_DSRDTR'])
 
 MODBUS_IP_PLC = config['setting']['MODBUS_IP_PLC']
-MODBUS_CLIENT = ModbusTcpClient(MODBUS_IP_PLC)
+# Timeout & retries dibuat pendek supaya UI tidak "hang" lama saat PLC sibuk/menolak koneksi
+# (PLC yang sama juga dipakai aplikasi Load/Brake Meter).
+MODBUS_TIMEOUT = 2
+MODBUS_RETRIES = 1
+MODBUS_CLIENT = ModbusTcpClient(MODBUS_IP_PLC, timeout=MODBUS_TIMEOUT, retries=MODBUS_RETRIES)
 REGISTER_DATA_SPEED = int(config['setting']['REGISTER_DATA_SPEED']) # 1512 = V1000
 REGISTER_DATA_SIDE_SLIP = int(config['setting']['REGISTER_DATA_SIDE_SLIP']) # 1612 = V1100
 
@@ -185,6 +190,64 @@ SENSOR_LENGTH = float(config['setting']['SENSOR_LENGTH']) # in mm
 STANDARD_MIN_SPEED = float(config['standard']['STANDARD_MIN_SPEED']) # in rpm
 STANDARD_MAX_SPEED = float(config['standard']['STANDARD_MAX_SPEED']) # in rpm
 STANDARD_MAX_SIDESLIP = float(config['standard']['STANDARD_MAX_SIDESLIP']) # in mm
+
+## Komunikasi PLC (Modbus TCP)
+# Satu koneksi persisten: connect() hanya kalau belum tersambung, tidak connect/close tiap detik.
+# Connect/close berulang-ulang bisa menghabiskan slot koneksi Modbus TCP di PLC yang juga
+# dipakai aplikasi Load/Brake Meter, sehingga salah satu aplikasi ditolak PLC.
+class ModbusIOError(Exception):
+    pass
+
+def modbus_ensure_connected():
+    if not MODBUS_CLIENT.connected:
+        try:
+            MODBUS_CLIENT.connect()
+        except Exception as e:
+            log_audit("PLC_CONNECT_ERROR", f"ip={MODBUS_IP_PLC} err={e}")
+    return bool(MODBUS_CLIENT.connected)
+
+def modbus_read_register(address, slave=1):
+    """Baca 1 holding register. Return None kalau gagal (gagal dicatat ke log audit)."""
+    if not modbus_ensure_connected():
+        return None
+    try:
+        result = MODBUS_CLIENT.read_holding_registers(address, count=1, slave=slave)
+    except Exception as e:
+        log_audit("PLC_READ_ERROR", f"addr={address} err={e}")
+        MODBUS_CLIENT.close()
+        return None
+    if result is None or result.isError():
+        log_audit("PLC_READ_ERROR", f"addr={address} result={result}")
+        return None
+    return result.registers[0]
+
+def _modbus_write(kind, address, value, slave=1):
+    """Tulis ke PLC, cek hasil (isError) dan catat ke log audit.
+    Raise ModbusIOError kalau gagal, supaya blok try/except pemanggil menampilkan toast
+    dan langkah berikutnya tidak dijalankan."""
+    if not modbus_ensure_connected():
+        log_audit("PLC_WRITE_SKIPPED", f"{kind} addr={address} value={value} (PLC tidak tersambung)")
+        raise ModbusIOError(f"PLC tidak tersambung (tulis {kind} {address})")
+    try:
+        if kind == 'register':
+            result = MODBUS_CLIENT.write_register(address, value, slave=slave)
+        else:
+            result = MODBUS_CLIENT.write_coil(address, value, slave=slave)
+    except Exception as e:
+        log_audit("PLC_WRITE_ERROR", f"{kind} addr={address} value={value} err={e}")
+        MODBUS_CLIENT.close()
+        raise ModbusIOError(f"exception tulis {kind} {address}: {e}") from e
+    if result is None or result.isError():
+        log_audit("PLC_WRITE_ERROR", f"{kind} addr={address} value={value} result={result}")
+        raise ModbusIOError(f"PLC menolak tulis {kind} {address}: {result}")
+    log_audit("PLC_WRITE_OK", f"{kind} addr={address} value={value}")
+    return result
+
+def modbus_write_register(address, value, slave=1):
+    return _modbus_write('register', address, int(value), slave=slave)
+
+def modbus_write_coil(address, value, slave=1):
+    return _modbus_write('coil', address, bool(value), slave=slave)
 
 mydb = None
 
@@ -551,14 +614,15 @@ class ScreenMain(MDScreen):
                 if SIMULATION_MODE:
                     dt_speed_value = np.round(np.random.uniform(STANDARD_MIN_SPEED - 5, STANDARD_MAX_SPEED + 5), 2)
                     dt_sideslip_value = np.round(np.random.uniform(-STANDARD_MAX_SIDESLIP - 3, STANDARD_MAX_SIDESLIP + 3), 2)
-                else:
-                    MODBUS_CLIENT.connect()
-                    speed_registers = MODBUS_CLIENT.read_holding_registers(REGISTER_DATA_SPEED, count=1, slave=1)
-                    sideslip_registers = MODBUS_CLIENT.read_holding_registers(REGISTER_DATA_SIDE_SLIP, count=1, slave=1)
-                    MODBUS_CLIENT.close()
+                elif flag_conn_stat:
+                    speed_raw = modbus_read_register(REGISTER_DATA_SPEED, slave=1)
+                    sideslip_raw = modbus_read_register(REGISTER_DATA_SIDE_SLIP, slave=1)
 
-                    dt_speed_value = np.round(self.unsigned_to_signed(speed_registers.registers[0]) / 10, 2) #dc
-                    dt_sideslip_value = np.round(self.unsigned_to_signed(sideslip_registers.registers[0]) / 10, 2) #dc
+                    # kalau gagal baca, tampilkan nilai terakhir (tidak menghentikan update tampilan lainnya)
+                    if speed_raw is not None:
+                        dt_speed_value = np.round(self.unsigned_to_signed(speed_raw) / 10, 2) #dc
+                    if sideslip_raw is not None:
+                        dt_sideslip_value = np.round(self.unsigned_to_signed(sideslip_raw) / 10, 2) #dc
 
                 screen_calibration.ids.lb_speed_val.text = str(dt_speed_value)
                 screen_calibration.ids.lb_sideslip_val.text = str(dt_sideslip_value)
@@ -598,9 +662,8 @@ class ScreenMain(MDScreen):
             flag_conn_stat = True
         else:
             try:
-                MODBUS_CLIENT.connect()
-                flag_conn_stat = MODBUS_CLIENT.connected
-                MODBUS_CLIENT.close()
+                # connect() hanya kalau belum tersambung; koneksi dibiarkan terbuka (persisten)
+                flag_conn_stat = modbus_ensure_connected()
 
             except Exception as e:
                 toast_msg = f'Gagal Memperbaharui Koneksi'
@@ -637,13 +700,13 @@ class ScreenMain(MDScreen):
                 dt_speed_value = np.round(np.random.uniform(STANDARD_MIN_SPEED - 5, STANDARD_MAX_SPEED + 5), 2)
                 dt_sideslip_value = np.round(abs(np.random.uniform(-STANDARD_MAX_SIDESLIP - 3, STANDARD_MAX_SIDESLIP + 3)), 2)
             elif flag_conn_stat:
-                MODBUS_CLIENT.connect()
-                speed_registers = MODBUS_CLIENT.read_holding_registers(REGISTER_DATA_SPEED, count=1, slave=1)
-                sideslip_registers = MODBUS_CLIENT.read_holding_registers(REGISTER_DATA_SIDE_SLIP, count=1, slave=1)
-                MODBUS_CLIENT.close()
+                speed_raw = modbus_read_register(REGISTER_DATA_SPEED, slave=1)
+                sideslip_raw = modbus_read_register(REGISTER_DATA_SIDE_SLIP, slave=1)
+                if speed_raw is None or sideslip_raw is None:
+                    raise ModbusIOError("gagal baca data speed/sideslip dari PLC")
 
-                dt_speed_value = np.round(self.unsigned_to_signed(speed_registers.registers[0]) / 10, 2)
-                dt_sideslip_value = abs(np.round(self.unsigned_to_signed(sideslip_registers.registers[0]) / 10, 2))
+                dt_speed_value = np.round(self.unsigned_to_signed(speed_raw) / 10, 2)
+                dt_sideslip_value = abs(np.round(self.unsigned_to_signed(sideslip_raw) / 10, 2))
         except Exception as e:
             toast_msg = f'Gagal Mengambil Data dari PLC'
             toast(toast_msg)
@@ -897,15 +960,16 @@ class ScreenCalibration(MDScreen):
         pass
 
     def on_leave(self):
-        pass
+        if self._auto_cal_event is not None:
+            self._auto_cal_event.cancel()
+            self._auto_cal_event = None
+        self._auto_cal_busy = False
 
     def exec_calibrate_default_ppr_speed(self):
         global flag_conn_stat
         try:
             if flag_conn_stat and not SIMULATION_MODE:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3077, True, slave=1) #M5
-                MODBUS_CLIENT.close()
+                modbus_write_coil(3077, True, slave=1) #M5
         except Exception as e:
             toast_msg = f"error send exec_calibrate_default_ppr_speed data to PLC Slave"
             toast(toast_msg)
@@ -915,9 +979,7 @@ class ScreenCalibration(MDScreen):
         global flag_conn_stat
         try:
             if flag_conn_stat and not SIMULATION_MODE:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3077, False, slave=1) #M5
-                MODBUS_CLIENT.close()
+                modbus_write_coil(3077, False, slave=1) #M5
         except Exception as e:
             toast_msg = f"error send rel_calibrate_default_ppr_speed data to PLC Slave"
             toast(toast_msg)
@@ -927,9 +989,7 @@ class ScreenCalibration(MDScreen):
         global flag_conn_stat
         try:
             if flag_conn_stat and not SIMULATION_MODE:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_register(1522, int(self.ids.tx_calibrate_ppr_speed.text), slave=1) #V1010
-                MODBUS_CLIENT.close()
+                modbus_write_register(1522, int(self.ids.tx_calibrate_ppr_speed.text), slave=1) #V1010
         except Exception as e:
             toast_msg = f"error send exec_calibrate_ppr_speed data to PLC Slave"
             toast(toast_msg)
@@ -939,9 +999,7 @@ class ScreenCalibration(MDScreen):
         global flag_conn_stat
         try:
             if flag_conn_stat and not SIMULATION_MODE:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3067, True, slave=1) #M15
-                MODBUS_CLIENT.close()
+                modbus_write_coil(3087, True, slave=1) #M15 (M0=3072; dulu salah 3067)
         except Exception as e:
             toast_msg = f"error send exec_calibrate_default_ppr_sideslip data to PLC Slave"
             toast(toast_msg)
@@ -951,9 +1009,7 @@ class ScreenCalibration(MDScreen):
         global flag_conn_stat
         try:
             if flag_conn_stat and not SIMULATION_MODE:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3067, False, slave=1) #M15
-                MODBUS_CLIENT.close()
+                modbus_write_coil(3087, False, slave=1) #M15 (M0=3072; dulu salah 3067)
         except Exception as e:
             toast_msg = f"error send rel_calibrate_default_ppr_sideslip data to PLC Slave"
             toast(toast_msg)
@@ -963,13 +1019,227 @@ class ScreenCalibration(MDScreen):
         global flag_conn_stat
         try:
             if flag_conn_stat and not SIMULATION_MODE:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_register(1622, int(self.ids.tx_calibrate_ppr_sideslip.text), slave=1) #V1110
-                MODBUS_CLIENT.close()
+                modbus_write_register(1622, int(self.ids.tx_calibrate_ppr_sideslip.text), slave=1) #V1110
         except Exception as e:
             toast_msg = f"error send exec_calibrate_ppr_sideslip data to PLC Slave"
             toast(toast_msg)
             Logger.error(f"{self.name}: {toast_msg}, {e}")  
+
+    # ================================================================================
+    # KALIBRASI OTOMATIS dengan nilai acuan (tambahan; form PPR manual di atas tetap ada)
+    # Rumus di PLC: speed V1000 = pulsa/detik x 600 / V1010 ; sideslip V1100 = pulsa x 314 / V1110
+    # Keduanya berbanding terbalik dengan PPR, jadi: PPR baru = PPR lama x terbaca / acuan
+    # ================================================================================
+    AUTO_CAL_SAMPLES = 10          # jumlah sampel pembacaan
+    AUTO_CAL_INTERVAL = 0.3        # detik antar sampel (10 x 0.3 = +/- 3 detik)
+    AUTO_CAL_MAX_RATIO = 2.0       # tolak kalau PPR baru > 2x atau < 0.5x PPR lama
+    AUTO_CAL_MAX_SPREAD = 0.05     # speed: tolak kalau (maks-min)/rata-rata > 5% (belum stabil)
+    REG_V1000_SPEED = 1512
+    REG_V1010_PPR_SPEED = 1522
+    REG_V1100_SIDESLIP = 1612
+    REG_V1110_PPR_SIDESLIP = 1622
+
+    _auto_cal_event = None
+    _auto_cal_busy = False
+    _sideslip_zero = None          # rata-rata V1100 (satuan 0.1 mm) saat tombol NOL ditekan
+
+    def _auto_read_signed(self, address):
+        raw = modbus_read_register(address, slave=1)
+        if raw is None:
+            return None
+        return raw - 65536 if raw >= 32768 else raw
+
+    def _auto_parse_ref(self, text_field):
+        try:
+            val = float(str(text_field.text).replace(',', '.'))
+        except ValueError:
+            return None
+        return val if val > 0 else None
+
+    def _auto_can_start(self):
+        if SIMULATION_MODE:
+            toast("Kalibrasi otomatis tidak tersedia di mode simulasi")
+            return False
+        if not flag_conn_stat:
+            toast("PLC tidak tersambung")
+            return False
+        if self._auto_cal_busy:
+            toast("Masih mengambil data, tunggu sebentar")
+            return False
+        return True
+
+    def _auto_sample(self, address, count, on_done, status_label):
+        """Ambil 'count' sampel register (signed) tanpa membekukan layar, lalu panggil on_done(list)."""
+        samples = []
+        attempts = [0]
+        self._auto_cal_busy = True
+
+        def tick(dt):
+            attempts[0] += 1
+            val = self._auto_read_signed(address)
+            if val is not None:
+                samples.append(val)
+            status_label.text = f"Mengambil data... {len(samples)}/{count}"
+            if len(samples) >= count or attempts[0] >= count * 2:
+                self._auto_cal_event.cancel()
+                self._auto_cal_event = None
+                self._auto_cal_busy = False
+                on_done(samples)
+
+        self._auto_cal_event = Clock.schedule_interval(tick, self.AUTO_CAL_INTERVAL)
+
+    def _auto_confirm_and_write(self, title, message, address, new_ppr, on_written):
+        from kivymd.uix.dialog import MDDialog
+        from kivymd.uix.button import MDFlatButton
+
+        def do_write(*args):
+            dialog.dismiss()
+            try:
+                modbus_write_register(address, new_ppr, slave=1)
+                on_written()
+            except Exception as e:
+                toast("Gagal menulis PPR baru ke PLC")
+                Logger.error(f"{self.name}: gagal tulis PPR {address}={new_ppr}, {e}")
+
+        def do_cancel(*args):
+            dialog.dismiss()
+            toast("Kalibrasi dibatalkan, PPR tidak diubah")
+
+        dialog = MDDialog(
+            title=title,
+            text=message,
+            buttons=[
+                MDFlatButton(text="BATAL", on_release=do_cancel),
+                MDFlatButton(text="SIMPAN", on_release=do_write),
+            ],
+        )
+        dialog.open()
+
+    def _auto_check_ratio(self, old_ppr, new_ppr, status_label):
+        if new_ppr <= 0 or new_ppr > 65535:
+            status_label.text = f"Gagal: PPR hasil hitung tidak valid ({new_ppr})"
+            return False
+        ratio = new_ppr / old_ppr
+        if ratio > self.AUTO_CAL_MAX_RATIO or ratio < 1 / self.AUTO_CAL_MAX_RATIO:
+            status_label.text = (f"Gagal: PPR berubah terlalu jauh ({old_ppr} -> {new_ppr}). "
+                                 f"Cek nilai acuan / pembacaan.")
+            return False
+        return True
+
+    # ---------- SPEEDO ----------
+    def exec_auto_calibrate_speed(self):
+        lb = self.ids.lb_auto_speed_status
+        if not self._auto_can_start():
+            return
+        ref = self._auto_parse_ref(self.ids.tx_auto_speed_ref)
+        if ref is None:
+            lb.text = "Isi kecepatan acuan (km/jam) lebih dari 0"
+            return
+
+        def on_done(samples):
+            try:
+                if len(samples) < self.AUTO_CAL_SAMPLES // 2:
+                    lb.text = "Gagal: pembacaan speed dari PLC tidak lengkap"
+                    return
+                values = [v / 10 for v in samples]              # V1000 satuan 0.1 km/jam
+                mean = sum(values) / len(values)
+                if mean < 1:
+                    lb.text = "Gagal: speed terbaca 0, roller belum berputar"
+                    return
+                spread = (max(values) - min(values)) / mean
+                if spread > self.AUTO_CAL_MAX_SPREAD:
+                    lb.text = (f"Gagal: kecepatan belum stabil ({min(values):.1f}-{max(values):.1f} km/jam). "
+                               f"Tahan kecepatan tetap lalu ulangi.")
+                    return
+                old_ppr = modbus_read_register(self.REG_V1010_PPR_SPEED, slave=1)
+                if not old_ppr:
+                    lb.text = "Gagal: PPR speed (V1010) tidak terbaca"
+                    return
+                new_ppr = int(round(old_ppr * mean / ref))
+                if not self._auto_check_ratio(old_ppr, new_ppr, lb):
+                    return
+                lb.text = f"Terbaca {mean:.1f} km/jam, acuan {ref:g} km/jam. Menunggu konfirmasi..."
+
+                def on_written():
+                    lb.text = f"Tersimpan: PPR speed {old_ppr} -> {new_ppr} (terbaca {mean:.1f}, acuan {ref:g} km/jam)"
+                    toast("PPR speed tersimpan")
+                    log_audit("CAL_SPEED_AUTO", f"read={mean:.2f} ref={ref} ppr_old={old_ppr} ppr_new={new_ppr} user={dt_user}")
+
+                self._auto_confirm_and_write(
+                    "Kalibrasi Speedo",
+                    f"Rata-rata terbaca: {mean:.1f} km/jam\nKecepatan acuan: {ref:g} km/jam\n\n"
+                    f"PPR speed: {old_ppr}  ->  {new_ppr}\n\nSimpan PPR baru ke PLC?",
+                    self.REG_V1010_PPR_SPEED, new_ppr, on_written)
+            except Exception as e:
+                lb.text = "Gagal menghitung kalibrasi speed"
+                Logger.error(f"{self.name}: auto calibrate speed, {e}")
+
+        self._auto_sample(self.REG_V1000_SPEED, self.AUTO_CAL_SAMPLES, on_done, lb)
+
+    # ---------- SIDESLIP ----------
+    def exec_auto_zero_sideslip(self):
+        lb = self.ids.lb_auto_sideslip_status
+        if not self._auto_can_start():
+            return
+
+        def on_done(samples):
+            if len(samples) < 3:
+                lb.text = "Gagal: pembacaan sideslip dari PLC tidak lengkap"
+                return
+            self._sideslip_zero = sum(samples) / len(samples)
+            lb.text = (f"Titik nol tersimpan ({self._sideslip_zero / 10:.1f} mm). "
+                       f"Geser plat sejauh jarak acuan, lalu tekan KALIBRASI OTOMATIS.")
+
+        self._auto_sample(self.REG_V1100_SIDESLIP, 5, on_done, lb)
+
+    def exec_auto_calibrate_sideslip(self):
+        lb = self.ids.lb_auto_sideslip_status
+        if not self._auto_can_start():
+            return
+        if self._sideslip_zero is None:
+            lb.text = "Tekan NOL dulu saat plat di posisi awal"
+            return
+        ref = self._auto_parse_ref(self.ids.tx_auto_sideslip_ref)
+        if ref is None:
+            lb.text = "Isi pergeseran acuan (mm) lebih dari 0"
+            return
+
+        def on_done(samples):
+            try:
+                if len(samples) < 3:
+                    lb.text = "Gagal: pembacaan sideslip dari PLC tidak lengkap"
+                    return
+                mean = sum(samples) / len(samples)
+                delta = abs(mean - self._sideslip_zero) / 10     # V1100 satuan 0.1 mm
+                if delta < 0.5:
+                    lb.text = "Gagal: plat belum bergeser dari titik nol"
+                    return
+                old_ppr = modbus_read_register(self.REG_V1110_PPR_SIDESLIP, slave=1)
+                if not old_ppr:
+                    lb.text = "Gagal: PPR sideslip (V1110) tidak terbaca"
+                    return
+                new_ppr = int(round(old_ppr * delta / ref))
+                if not self._auto_check_ratio(old_ppr, new_ppr, lb):
+                    return
+                lb.text = f"Bergeser {delta:.1f} mm, acuan {ref:g} mm. Menunggu konfirmasi..."
+
+                def on_written():
+                    self._sideslip_zero = None    # skala berubah, titik nol harus diambil ulang
+                    lb.text = (f"Tersimpan: PPR sideslip {old_ppr} -> {new_ppr} (terbaca {delta:.1f}, acuan {ref:g} mm). "
+                               f"Tekan NOL lagi untuk cek ulang.")
+                    toast("PPR sideslip tersimpan")
+                    log_audit("CAL_SIDESLIP_AUTO", f"read={delta:.2f} ref={ref} ppr_old={old_ppr} ppr_new={new_ppr} user={dt_user}")
+
+                self._auto_confirm_and_write(
+                    "Kalibrasi Sideslip",
+                    f"Pergeseran terbaca: {delta:.1f} mm\nPergeseran acuan: {ref:g} mm\n\n"
+                    f"PPR sideslip: {old_ppr}  ->  {new_ppr}\n\nSimpan PPR baru ke PLC?",
+                    self.REG_V1110_PPR_SIDESLIP, new_ppr, on_written)
+            except Exception as e:
+                lb.text = "Gagal menghitung kalibrasi sideslip"
+                Logger.error(f"{self.name}: auto calibrate sideslip, {e}")
+
+        self._auto_sample(self.REG_V1100_SIDESLIP, 5, on_done, lb)
 
     def exec_cylinder_up(self):
         global flag_conn_stat, flag_cylinder
@@ -978,9 +1248,7 @@ class ScreenCalibration(MDScreen):
             flag_cylinder = True
         try:
             if flag_conn_stat and not SIMULATION_MODE:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3073, flag_cylinder, slave=1) #M1
-                MODBUS_CLIENT.close()
+                modbus_write_coil(3073, flag_cylinder, slave=1) #M1
         except:
             toast("error send exec_cylinder_up data to PLC Slave") 
 
@@ -991,9 +1259,7 @@ class ScreenCalibration(MDScreen):
             flag_cylinder = False
         try:
             if flag_conn_stat and not SIMULATION_MODE:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3074, not flag_cylinder, slave=1) #M2
-                MODBUS_CLIENT.close()
+                modbus_write_coil(3074, not flag_cylinder, slave=1) #M2
         except:
             toast("error send exec_cylinder_down data to PLC Slave") 
 
@@ -1002,10 +1268,8 @@ class ScreenCalibration(MDScreen):
 
         try:
             if flag_conn_stat and not SIMULATION_MODE:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3073, False, slave=1) #M1
-                MODBUS_CLIENT.write_coil(3074, False, slave=1) #M3
-                MODBUS_CLIENT.close()
+                modbus_write_coil(3073, False, slave=1) #M1
+                modbus_write_coil(3074, False, slave=1) #M3
         except:
             toast("error send exec_cylinder_stop data to PLC Slave")   
 
@@ -1431,9 +1695,7 @@ class ScreenSpeedMeter(MDScreen):
             flag_cylinder = True
         try:
             if flag_conn_stat and not SIMULATION_MODE:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3073, flag_cylinder, slave=1) #M1
-                MODBUS_CLIENT.close()
+                modbus_write_coil(3073, flag_cylinder, slave=1) #M1
         except:
             toast("error send exec_cylinder_up data to PLC Slave") 
 
@@ -1444,9 +1706,7 @@ class ScreenSpeedMeter(MDScreen):
             flag_cylinder = False
         try:
             if flag_conn_stat and not SIMULATION_MODE:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3074, not flag_cylinder, slave=1) #M2
-                MODBUS_CLIENT.close()
+                modbus_write_coil(3074, not flag_cylinder, slave=1) #M2
         except:
             toast("error send exec_cylinder_down data to PLC Slave") 
 
@@ -1455,10 +1715,8 @@ class ScreenSpeedMeter(MDScreen):
 
         try:
             if flag_conn_stat and not SIMULATION_MODE:
-                MODBUS_CLIENT.connect()
-                MODBUS_CLIENT.write_coil(3073, False, slave=1) #M1
-                MODBUS_CLIENT.write_coil(3074, False, slave=1) #M3
-                MODBUS_CLIENT.close()
+                modbus_write_coil(3073, False, slave=1) #M1
+                modbus_write_coil(3074, False, slave=1) #M3
         except:
             toast("error send exec_cylinder_stop data to PLC Slave")    
 
@@ -1988,7 +2246,79 @@ class ScreenSideSlipMeter(MDScreen):
 class RootScreen(ScreenManager):
     pass             
 
+# ------------------------------------------------------------------
+# Logo perusahaan (pengganti logo TRB) diambil dari database: web_sistem.logo_company (MEDIUMBLOB).
+# Disimpan sebagai cache di %LOCALAPPDATA% supaya tetap tampil saat database tidak bisa diakses.
+# Kalau database & cache tidak ada, pakai logo bawaan assets/images/logo-trb.png.
+# ------------------------------------------------------------------
+LOGO_COMPANY_DEFAULT = 'assets/images/logo-trb.png'
+LOGO_COMPANY_CACHE_DIR = os.path.join(os.getenv('LOCALAPPDATA') or application_path, 'VIIMS-SpeedSideslipMeter', 'logo')
+
+def _logo_image_ext(data):
+    if data[:8] == b'\x89PNG\r\n\x1a\n':
+        return '.png'
+    if data[:3] == b'\xff\xd8\xff':
+        return '.jpg'
+    return None
+
+def get_cached_logo_company():
+    """Path logo cache terbaru, atau None kalau belum ada."""
+    try:
+        files = [os.path.join(LOGO_COMPANY_CACHE_DIR, f) for f in os.listdir(LOGO_COMPANY_CACHE_DIR)
+                 if f.startswith('logo_company_')]
+        return max(files, key=os.path.getmtime) if files else None
+    except OSError:
+        return None
+
+def fetch_logo_company():
+    """Ambil logo dari database lalu simpan ke cache. Return path file, atau None kalau gagal/kosong."""
+    conn = None
+    try:
+        conn = mysql.connector.connect(host=DB_HOST, user=DB_USER, password=DB_PASSWORD, database=DB_NAME, connection_timeout=5)
+        cursor = conn.cursor()
+        cursor.execute("SELECT logo_company FROM web_sistem WHERE logo_company IS NOT NULL ORDER BY id LIMIT 1")
+        row = cursor.fetchone()
+        if not row or not row[0]:
+            Logger.info("Logo: web_sistem.logo_company kosong, pakai logo bawaan.")
+            return None
+        data = bytes(row[0])
+        ext = _logo_image_ext(data)
+        if ext is None:
+            Logger.warning("Logo: isi web_sistem.logo_company bukan PNG/JPG, diabaikan.")
+            return None
+
+        # Nama file memakai hash isi gambar: kalau logo di database diganti, path berubah
+        # sehingga Kivy tidak menampilkan gambar lama dari cache-nya.
+        os.makedirs(LOGO_COMPANY_CACHE_DIR, exist_ok=True)
+        path = os.path.join(LOGO_COMPANY_CACHE_DIR, f"logo_company_{hashlib.md5(data).hexdigest()[:12]}{ext}")
+        if not os.path.exists(path):
+            tmp = path + '.tmp'
+            with open(tmp, 'wb') as f:
+                f.write(data)
+            os.replace(tmp, path)
+        os.utime(path, None)
+        for f in os.listdir(LOGO_COMPANY_CACHE_DIR):
+            old = os.path.join(LOGO_COMPANY_CACHE_DIR, f)
+            if f.startswith('logo_company_') and old != path:
+                try:
+                    os.remove(old)
+                except OSError:
+                    pass
+        return path
+    except Exception as e:
+        Logger.warning(f"Logo: gagal ambil logo dari database ({e}), pakai cache/bawaan.")
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
 class SpeedMeterApp(MDApp):
+    # Dipakai di semua file .kv: source: app.logo_company
+    logo_company = StringProperty(LOGO_COMPANY_DEFAULT)
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         Window.bind(on_resize=self.on_window_resize)
@@ -2001,6 +2331,11 @@ class SpeedMeterApp(MDApp):
         self.theme_cls.accent_palette = "Blue"
         self.theme_cls.theme_style = "Light"
         self.icon = 'assets/images/logo-load-app.png'
+
+        # Tampilkan logo cache dulu (kalau ada), lalu perbarui dari database di background
+        # supaya aplikasi tidak menunggu koneksi database saat dibuka.
+        self.logo_company = get_cached_logo_company() or LOGO_COMPANY_DEFAULT
+        threading.Thread(target=self._load_logo_company, daemon=True).start()
         window_size_y = Window.size[0]
         window_size_x = Window.size[1]
         self.set_dynamic_fonts(Window.size)
@@ -2056,6 +2391,11 @@ class SpeedMeterApp(MDApp):
         Window.fullscreen = 'auto'
         Builder.load_file('main.kv')
         return RootScreen()
+
+    def _load_logo_company(self):
+        path = fetch_logo_company()
+        if path:
+            Clock.schedule_once(lambda dt: setattr(self, 'logo_company', path))
 
     def on_window_resize(self, window, width, height):
         Logger.info(f"Window size: {width}x{height}")
