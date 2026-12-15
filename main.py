@@ -108,6 +108,7 @@ from kivymd.app import MDApp
 import numpy as np
 import configparser, mysql.connector
 from pymodbus.client import ModbusTcpClient
+from pymodbus.pdu import ExceptionResponse
 from fpdf import FPDF
 
 colors = {
@@ -214,19 +215,34 @@ def modbus_ensure_connected():
     return bool(MODBUS_CLIENT.connected)
 
 def modbus_read_register(address, slave=1):
-    """Baca 1 holding register. Return None kalau gagal (gagal dicatat ke log audit)."""
-    if not modbus_ensure_connected():
-        return None
-    try:
-        result = MODBUS_CLIENT.read_holding_registers(address, count=1, slave=slave)
-    except Exception as e:
-        log_audit("PLC_READ_ERROR", f"addr={address} err={e}")
-        MODBUS_CLIENT.close()
-        return None
-    if result is None or result.isError():
-        log_audit("PLC_READ_ERROR", f"addr={address} result={result}")
-        return None
-    return result.registers[0]
+    """Baca 1 holding register. Return None kalau gagal (gagal dicatat ke log audit).
+
+    Koneksi persisten bisa sudah diputus PLC tanpa diketahui (mis. idle terlalu lama atau slot
+    koneksi dipakai aplikasi lain -> WinError 10054). MODBUS_CLIENT.connected hanya mengecek
+    socket masih ada, bukan masih hidup, jadi pembacaan pertama sesudahnya gagal. Karena itu
+    kalau gagal karena koneksi, socket ditutup lalu langsung sambung ulang dan baca sekali lagi."""
+    for attempt in (1, 2):
+        if not modbus_ensure_connected():
+            # PLC tidak terjangkau: jangan coba lagi (tiap connect bisa menahan UI s/d MODBUS_TIMEOUT)
+            return None
+        try:
+            result = MODBUS_CLIENT.read_holding_registers(address, count=1, slave=slave)
+        except Exception as e:
+            log_audit("PLC_READ_ERROR", f"addr={address} attempt={attempt} err={e}")
+            MODBUS_CLIENT.close()
+            continue
+        if isinstance(result, ExceptionResponse):
+            # PLC menjawab tapi menolak (mis. alamat salah): koneksi sehat, coba ulang tidak berguna
+            log_audit("PLC_READ_ERROR", f"addr={address} attempt={attempt} result={result}")
+            return None
+        if result is None or result.isError():
+            log_audit("PLC_READ_ERROR", f"addr={address} attempt={attempt} result={result}")
+            MODBUS_CLIENT.close()
+            continue
+        if attempt > 1:
+            log_audit("PLC_READ_RECOVERED", f"addr={address} (berhasil setelah sambung ulang)")
+        return result.registers[0]
+    return None
 
 def _modbus_write(kind, address, value, slave=1):
     """Tulis ke PLC, cek hasil (isError) dan catat ke log audit.
@@ -693,8 +709,14 @@ class ScreenMain(MDScreen):
             flag_conn_stat = True
         else:
             try:
-                # connect() hanya kalau belum tersambung; koneksi dibiarkan terbuka (persisten)
-                flag_conn_stat = modbus_ensure_connected()
+                if flag_play:
+                    # sedang mengukur: regular_get_data sudah membaca tiap detik, cukup cek socket
+                    flag_conn_stat = modbus_ensure_connected()
+                else:
+                    # heartbeat: benar-benar baca 1 register supaya status "PLC Terhubung" sesuai
+                    # kenyataan, dan koneksi yang sudah diputus PLC langsung ketahuan & disambung
+                    # ulang sebelum operator menekan MULAI.
+                    flag_conn_stat = modbus_read_register(REGISTER_DATA_SPEED, slave=1) is not None
 
             except Exception as e:
                 toast_msg = f'Gagal Memperbaharui Koneksi'
@@ -712,39 +734,74 @@ class ScreenMain(MDScreen):
             return val - 65536
         return val
 
+    MAX_READ_FAILURES = 5   # gagal baca berturut-turut sebelum pengukuran dibatalkan
+    _read_failures = 0
+
     def regular_get_data(self, dt):
         global count_starting, count_get_data
         global dt_speed_value, dt_sideslip_value
         global flag_play
+        # flag_speed_continuous aktif = pengujian speed; selain itu = pengujian sideslip.
+        # Hanya register milik pengujian yang sedang berjalan yang dibaca, supaya gagal baca
+        # register lain tidak ikut menggagalkan pengukuran.
+        is_speed = flag_speed_continuous
         try:
-            if flag_speed_continuous:
-                pass    # speed: tidak ada hitung mundur, berhenti hanya lewat tombol STOP
-            else:
-                if(count_starting > 0):
-                    count_starting -= 1
-
-                if(count_get_data > 0):
-                    count_get_data -= 1
-
-                elif(count_get_data <= 0):
-                    flag_play = False
-                    Clock.unschedule(self.regular_get_data)
-
             if SIMULATION_MODE:
                 dt_speed_value = np.round(np.random.uniform(STANDARD_MIN_SPEED - 5, STANDARD_MAX_SPEED + 5), 2)
                 dt_sideslip_value = np.round(abs(np.random.uniform(-STANDARD_MAX_SIDESLIP - 3, STANDARD_MAX_SIDESLIP + 3)), 2)
-            elif flag_conn_stat:
-                speed_raw = modbus_read_register(REGISTER_DATA_SPEED, slave=1)
-                sideslip_raw = modbus_read_register(REGISTER_DATA_SIDE_SLIP, slave=1)
-                if speed_raw is None or sideslip_raw is None:
-                    raise ModbusIOError("gagal baca data speed/sideslip dari PLC")
-
-                dt_speed_value = np.round(self.unsigned_to_signed(speed_raw) / 10, 2)
-                dt_sideslip_value = abs(np.round(self.unsigned_to_signed(sideslip_raw) / 10, 2))
+            else:
+                # tidak digerbang flag_conn_stat: modbus_read_register menyambung ulang sendiri.
+                # Dulu kalau flag_conn_stat False pembacaan dilewati diam-diam, nilai tetap 0 dan
+                # sideslip 0 mm bisa dinilai LULUS tanpa pernah membaca PLC.
+                raw = modbus_read_register(REGISTER_DATA_SPEED if is_speed else REGISTER_DATA_SIDE_SLIP, slave=1)
+                if raw is None:
+                    raise ModbusIOError("gagal baca data " + ("speed" if is_speed else "sideslip") + " dari PLC")
+                if is_speed:
+                    dt_speed_value = np.round(self.unsigned_to_signed(raw) / 10, 2)
+                else:
+                    dt_sideslip_value = abs(np.round(self.unsigned_to_signed(raw) / 10, 2))
         except Exception as e:
+            self._read_failures += 1
             toast_msg = f'Gagal Mengambil Data dari PLC'
             toast(toast_msg)
-            Logger.error(f"{self.name}: {toast_msg}, {e}")
+            Logger.error(f"{self.name}: {toast_msg} ({self._read_failures}x), {e}")
+            if self._read_failures >= self.MAX_READ_FAILURES:
+                self.abort_measurement(is_speed)
+            # pembacaan gagal tidak menghabiskan jatah hitungan akuisisi: coba lagi di tick berikutnya
+            return
+
+        self._read_failures = 0
+        if flag_speed_continuous:
+            return    # speed: tidak ada hitung mundur, berhenti hanya lewat tombol STOP
+
+        if(count_starting > 0):
+            count_starting -= 1
+
+        if(count_get_data > 0):
+            count_get_data -= 1
+
+        if(count_get_data <= 0):
+            flag_play = False
+            Clock.unschedule(self.regular_get_data)
+
+    def abort_measurement(self, is_speed):
+        # PLC tidak bisa dibaca berulang kali: hentikan pengukuran, jangan tampilkan/simpan hasil palsu.
+        global flag_play, flag_speed_continuous, flag_speed_measured, flag_sideslip_measured
+        Clock.unschedule(self.regular_get_data)
+        flag_play = False
+        flag_speed_continuous = False
+        self._read_failures = 0
+        screen = self.screen_manager.get_screen('screen_speed_meter' if is_speed else 'screen_sideslip_meter')
+        if is_speed:
+            flag_speed_measured = False
+            screen.ids.bt_stop.disabled = True
+        else:
+            flag_sideslip_measured = False
+        screen.ids.lb_test_subtitle.text = "GAGAL MENGUKUR"
+        screen.ids.lb_info.text = "Gagal Mengambil Data dari PLC, Periksa Koneksi PLC,\nLalu Tekan Tombol ULANGI"
+        screen.ids.lb_test_result.md_bg_color = "#EEEEEE"
+        screen.ids.lb_test_result.text = ""
+        log_audit("TEST_ABORTED_PLC", f"test={'speed' if is_speed else 'sideslip'} antrian={dt_no_antri} nopol={dt_no_pol}")
 
     def exec_reload_database(self):
         global mydb
